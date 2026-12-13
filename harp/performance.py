@@ -33,9 +33,19 @@ def configure_cuda(
         raise ValueError("unsupported SDPA backend")
     capability = torch.cuda.get_device_capability(device)
     ampere_or_newer = capability >= (8, 0)
+    # ROCm exposes the CUDA namespace for device compatibility, but cuDNN
+    # SDPA is not available.  Math SDPA is the portable backend and avoids
+    # the invalid-backend failure in transformers/HuBERT attention.
+    is_rocm = torch.version.hip is not None
     torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
     torch.backends.cudnn.allow_tf32 = allow_tf32
-    if ampere_or_newer:
+    if is_rocm:
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_math_sdp(True)
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        attention_backend = "math"
+    elif ampere_or_newer:
         torch.backends.cuda.enable_flash_sdp(False)
         torch.backends.cuda.enable_mem_efficient_sdp(False)
         torch.backends.cuda.enable_math_sdp(False)
@@ -55,7 +65,7 @@ def configure_cuda(
         "compute_capability": capability,
         "precision": "bf16" if ampere_or_newer else "fp16",
         "sdpa_backend": attention_backend,
-        "cudnn_sdpa": ampere_or_newer,
+        "cudnn_sdpa": ampere_or_newer and not is_rocm,
         "allow_tf32": allow_tf32,
     }
 

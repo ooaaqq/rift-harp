@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .audio_compat import ensure_torchaudio
 from .config import HARPConfig
 from .f0 import FCPEFrontend
 from .feature_contract import FeatureContract, validate_feature_contract
@@ -26,9 +27,9 @@ from .flow_transform import FlowTransform
 from .model import HARPCore
 from .performance import configure_cuda, resolve_device
 from .vocoder import (
+    _forward_pc_nsf_with_source,
     load_pc_nsf,
     prepare_pc_nsf_harmonic_source,
-    synthesize_pc_nsf,
 )
 
 
@@ -46,6 +47,7 @@ class FrozenContentEncoder(nn.Module):
 
     @classmethod
     def load(cls, path: Path, content_dim: int) -> FrozenContentEncoder:
+        ensure_torchaudio()
         from transformers import AutoModel
 
         backbone = AutoModel.from_pretrained(
@@ -164,11 +166,28 @@ class FeatureExtractor:
         self.encoder.to(device).eval()
         self.pitch_frontend = FCPEFrontend.load(device)
 
+    @staticmethod
+    def _resample(waveform: Tensor, source_rate: int, target_rate: int) -> Tensor:
+        """Resample without requiring a CUDA-linked torchaudio extension."""
+        if source_rate == target_rate:
+            return waveform
+        ensure_torchaudio()
+        try:
+            import torchaudio.functional as AF
+        except (ImportError, OSError):
+            size = round(waveform.shape[-1] * target_rate / source_rate)
+            return F.interpolate(
+                waveform.reshape(-1, 1, waveform.shape[-1]),
+                size=size,
+                mode="linear",
+                align_corners=False,
+            ).reshape(*waveform.shape[:-1], size)
+        return AF.resample(waveform, source_rate, target_rate)
+
     @torch.inference_mode()
     def extract(self, input_path: Path) -> tuple[Tensor, Tensor, Tensor, Tensor, int]:
         config, device = self.config, self.device
         import soundfile as sf
-        import torchaudio.functional as AF
 
         audio, source_rate = sf.read(input_path, dtype="float32", always_2d=True)
         waveform = torch.from_numpy(audio).mean(dim=1)
@@ -176,9 +195,9 @@ class FeatureExtractor:
             target_samples = round(
                 Fraction(len(audio), source_rate) * config.feature.sample_rate
             )
-            waveform = AF.resample(waveform, source_rate, config.feature.sample_rate)[
-                :target_samples
-            ]
+            waveform = self._resample(
+                waveform, source_rate, config.feature.sample_rate
+            )[:target_samples]
         if not torch.isfinite(waveform).all():
             raise ValueError("input contains non-finite samples")
         expected_samples = waveform.numel()
@@ -192,7 +211,7 @@ class FeatureExtractor:
         context = frames * hop - expected_samples
         if context:
             waveform = F.pad(waveform[None, None], (0, context), mode="reflect")[0, 0]
-        content_waveform = AF.resample(waveform, config.feature.sample_rate, 16_000)
+        content_waveform = self._resample(waveform, config.feature.sample_rate, 16_000)
         encoder = self.encoder
         content = encode_content(encoder, content_waveform, 16_000, device)
         content = _resize_matrix(content, frames)
@@ -272,16 +291,28 @@ def render_mel(
     frames = content.shape[0]
     left_context = (visible - core) // 2
     starts = _window_starts(frames, core, overlap)
-    accumulated = torch.zeros(frames, noise.shape[-1])
-    weight_sum = torch.zeros(frames)
+    content = content.to(device)
+    f0 = f0.to(device)
+    rms = rms.to(device)
+    noise = noise.to(device)
+    accumulated = torch.zeros(
+        frames, noise.shape[-1], device=device, dtype=torch.float32
+    )
+    weight_sum = torch.zeros(frames, device=device, dtype=torch.float32)
     for batch_start in range(0, len(starts), batch_size):
         selected = starts[batch_start : batch_start + batch_size]
         batch = {
-            "content": torch.zeros(len(selected), visible, content.shape[-1]),
-            "f0": torch.zeros(len(selected), visible, 1),
-            "rms": torch.zeros(len(selected), visible, 1),
-            "noise": torch.zeros(len(selected), visible, noise.shape[-1]),
-            "mask": torch.zeros(len(selected), visible, dtype=torch.bool),
+            "content": torch.zeros(
+                len(selected), visible, content.shape[-1], device=device
+            ),
+            "f0": torch.zeros(len(selected), visible, 1, device=device),
+            "rms": torch.zeros(len(selected), visible, 1, device=device),
+            "noise": torch.zeros(
+                len(selected), visible, noise.shape[-1], device=device
+            ),
+            "mask": torch.zeros(
+                len(selected), visible, dtype=torch.bool, device=device
+            ),
         }
         for index, start in enumerate(selected):
             visible_start = start - left_context
@@ -302,7 +333,6 @@ def render_mel(
                 source_start:source_stop
             ]
             batch["mask"][index, target_start:target_stop] = True
-        batch = {name: value.to(device) for name, value in batch.items()}
         prediction = system.sample(
             batch["content"],
             batch["f0"],
@@ -316,7 +346,7 @@ def render_mel(
             speaker_code_override=(
                 None if speaker_code is None else speaker_code.expand(len(selected), -1)
             ),
-        ).cpu()
+        )
         for index, start in enumerate(selected):
             stop = min(frames, start + core)
             length = stop - start
@@ -325,11 +355,12 @@ def render_mel(
             weights = _core_weights(
                 length, overlap, first=start == 0, last=stop == frames
             )
-            accumulated[start:stop] += values * weights[:, None]
+            weights = weights.to(device)
+            accumulated[start:stop] += values.float() * weights[:, None]
             weight_sum[start:stop] += weights
     if bool((weight_sum <= 0).any()):
         raise RuntimeError("mel overlap-add left uncovered frames")
-    return accumulated / weight_sum[:, None]
+    return (accumulated / weight_sum[:, None]).cpu()
 
 
 @torch.inference_mode()
@@ -343,47 +374,78 @@ def vocode_chunked(
     core_frames: int = 1024,
     context_frames: int = 64,
     overlap_frames: int = 4,
+    batch_size: int = 1,
+    compute_dtype: torch.dtype | None = None,
 ) -> Tensor:
     """Vocode long tracks with global excitation and waveform overlap-add."""
-    if core_frames <= overlap_frames or overlap_frames < 0:
+    if core_frames <= overlap_frames or overlap_frames < 0 or batch_size <= 0:
         raise ValueError("core_frames must be greater than overlap_frames")
     frames = mel.shape[0]
     if frames <= 0:
         return torch.empty(0)
     harmonic_source = prepare_pc_nsf_harmonic_source(vocoder, f0, device)
     stride = core_frames - overlap_frames
-    output = torch.zeros(frames * hop_length)
+    output = torch.zeros(frames * hop_length, device=device)
     weight_sum = torch.zeros_like(output)
 
+    chunks = []
     for start in range(0, frames, stride):
         stop = min(mel.shape[0], start + core_frames)
         visible_start = max(0, start - context_frames)
         visible_stop = min(mel.shape[0], stop + context_frames)
-        waveform = synthesize_pc_nsf(
-            vocoder,
-            mel[visible_start:visible_stop],
-            f0[visible_start:visible_stop],
-            device,
-            harmonic_source=harmonic_source[
-                :, :, visible_start * vocoder.upp : visible_stop * vocoder.upp
+        chunks.append((start, stop, visible_start, visible_stop))
+
+    # Interior chunks have identical lengths and can share one generator call.
+    # Boundary chunks are grouped separately so no padding changes the vocoder
+    # input or the overlap-add geometry.
+    groups = []
+    for chunk in chunks:
+        length = chunk[3] - chunk[2]
+        if not groups or groups[-1][0] != length or len(groups[-1][1]) >= batch_size:
+            groups.append((length, [chunk]))
+        else:
+            groups[-1][1].append(chunk)
+    for _, group in groups:
+        mel_batch = torch.stack(
+            [
+                mel[visible_start:visible_stop].T
+                for _, _, visible_start, visible_stop in group
+            ]
+        ).to(device)
+        source_batch = torch.cat(
+            [
+                harmonic_source[
+                    :, :, visible_start * vocoder.upp : visible_stop * vocoder.upp
+                ]
+                for _, _, visible_start, visible_stop in group
             ],
+            dim=0,
         )
-        keep_start = (start - visible_start) * hop_length
-        keep_length = (stop - start) * hop_length
-        piece = waveform[keep_start : keep_start + keep_length]
-        weights = torch.ones(keep_length)
-        fade = min(overlap_frames * hop_length, keep_length)
-        if start > 0 and fade:
-            phase = torch.linspace(0, torch.pi / 2, fade)
-            weights[:fade] = phase.sin().square()
-        if stop < frames and fade:
-            phase = torch.linspace(0, torch.pi / 2, fade)
-            weights[-fade:] = phase.cos().square()
-        output[start * hop_length : stop * hop_length] += piece * weights
-        weight_sum[start * hop_length : stop * hop_length] += weights
+        with torch.autocast(
+            device_type=device.type,
+            dtype=compute_dtype,
+            enabled=device.type == "cuda" and compute_dtype is not None,
+        ):
+            waveform_batch = _forward_pc_nsf_with_source(
+                vocoder, mel_batch, source_batch
+            )[:, 0].float()
+        for index, (start, stop, visible_start, _) in enumerate(group):
+            keep_start = (start - visible_start) * hop_length
+            keep_length = (stop - start) * hop_length
+            piece = waveform_batch[index, keep_start : keep_start + keep_length]
+            weights = torch.ones(keep_length, device=device)
+            fade = min(overlap_frames * hop_length, keep_length)
+            if start > 0 and fade:
+                phase = torch.linspace(0, torch.pi / 2, fade)
+                weights[:fade] = phase.sin().square()
+            if stop < frames and fade:
+                phase = torch.linspace(0, torch.pi / 2, fade)
+                weights[-fade:] = phase.cos().square()
+            output[start * hop_length : stop * hop_length] += piece * weights
+            weight_sum[start * hop_length : stop * hop_length] += weights
     if bool((weight_sum <= 0).any()):
         raise RuntimeError("vocoder overlap-add left uncovered samples")
-    return output / weight_sum
+    return (output / weight_sum).float().cpu()
 
 
 def _sha256(path: Path) -> str:
@@ -473,6 +535,8 @@ class SingerConverter:
         guidance: float,
         seed: int,
         window_batch_size: int,
+        vocoder_batch_size: int = 1,
+        vocoder_dtype: torch.dtype | None = None,
     ) -> tuple[Tensor, dict]:
         if (
             steps <= 0
@@ -485,6 +549,8 @@ class SingerConverter:
                 "guidance must be finite and nonnegative"
             )
         started = time.perf_counter()
+        if self.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(self.device)
         waveform, content, f0, rms, samples = self.features.extract(input_path)
         generator = torch.Generator(device="cpu").manual_seed(seed)
         noise = torch.randn(
@@ -507,7 +573,13 @@ class SingerConverter:
             guidance_strength=guidance,
         )
         converted = vocode_chunked(
-            self.vocoder, mel, f0, self.device, self.config.feature.hop_length
+            self.vocoder,
+            mel,
+            f0,
+            self.device,
+            self.config.feature.hop_length,
+            batch_size=vocoder_batch_size,
+            compute_dtype=vocoder_dtype,
         )
         if converted.numel() < samples:
             raise RuntimeError(
@@ -516,7 +588,15 @@ class SingerConverter:
         converted = converted[:samples].float().cpu()
         if not torch.isfinite(converted).all():
             raise ValueError("conversion produced non-finite samples")
-        return converted, {
+        memory: dict[str, int] | None = None
+        if self.device.type == "cuda":
+            memory = {
+                "current_allocated_bytes": torch.cuda.memory_allocated(self.device),
+                "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device),
+                "current_reserved_bytes": torch.cuda.memory_reserved(self.device),
+                "peak_reserved_bytes": torch.cuda.max_memory_reserved(self.device),
+            }
+        record = {
             "artifact_type": "rift_harp_singer_conversion_v3",
             "input_sha256": _sha256(input_path),
             "finetune_sha256": self.finetune_sha256,
@@ -531,11 +611,15 @@ class SingerConverter:
                 "guidance": guidance,
                 "seed": seed,
                 "window_batch_size": window_batch_size,
+                "vocoder_batch_size": vocoder_batch_size,
             },
             "vocoder_revision": self.vocoder_revision,
             "runtime": self.runtime,
             "elapsed_seconds": time.perf_counter() - started,
         }
+        if memory is not None:
+            record["runtime"]["memory"] = memory
+        return converted, record
 
 
 def main() -> None:

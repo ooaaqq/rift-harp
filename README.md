@@ -23,6 +23,16 @@ uv run pytest
 ruff check .
 ```
 
+`harp/pymss_runtime.py` is the local source-separation worker launched by HARP
+Studio's `harp-separate local` command. Studio supplies the Python environment
+from its `rocm` extra and `uv.lock`, an explicit JSON request, verified model
+assets, and a fresh output directory. This worker does not change the HARP
+training environment. It uses public PyTorch function dispatch to route dense
+inference SDPA to compiled FlexAttention, without patching PyMSS classes or
+installed packages. Unsupported attention inputs fail explicitly; there is no
+automatic backend or window fallback. Studio owns source conversion, full
+output validation, and publication; the worker returns every model stem.
+
 All regular CLIs default to `--device auto`, selecting CUDA when available and
 CPU otherwise. A short local training or fine-tuning smoke run can also add
 `--no-compile`; explicit `--device cpu` remains available for deterministic CPU
@@ -92,6 +102,29 @@ uv run harp-adapt-singer \
 ```
 
 ## Inference
+
+See [docs/inference-only.md](docs/inference-only.md) for the dedicated runtime,
+ROCm setup, cache identity, performance switches, and validation profile.
+
+For the resident inference-only path, install only the inference extra and use
+`harp-infer`. Its speed-first defaults run 20M/EMA checkpoints with 48 Euler
+steps, guidance 1.0, seed 7, Flow/vocoder batch sizes of 16, and fp16 compute.
+`--feature-cache` stores ContentVec and FCPE features by source, frontend, and
+ContentVec identity; Flow sampling and vocoding still run for every conversion.
+
+```bash
+uv sync --extra inference
+uv run harp-infer \
+  --config configs/foundation.json \
+  --finetune /path/to/luzao-20m-inference.pt \
+  --input /path/to/vocals.wav \
+  --output /path/to/output.wav \
+  --content-model /path/to/content-vec-best \
+  --pc-nsf-checkout /path/to/SingingVocoders \
+  --pc-nsf-lock /path/to/pc_nsf_hifigan.lock.json \
+  --vocoder-checkpoint /path/to/pc_nsf_hifigan.ckpt \
+  --feature-cache /path/to/harp-feature-cache
+```
 
 Target-singer inference loads the EMA acoustic model and matching EMA singer
 code from one compact checkpoint. Source audio is converted to ContentVec, F0,

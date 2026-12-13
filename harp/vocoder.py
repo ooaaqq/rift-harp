@@ -169,8 +169,8 @@ def _forward_pc_nsf_with_source(
     """
     if not bool(getattr(generator, "mini_nsf", False)):
         raise ValueError("global harmonic source requires mini-NSF generator")
-    if harmonic_source.ndim != 3 or harmonic_source.shape[0] != 1:
-        raise ValueError("harmonic_source must have shape [1, 1, samples]")
+    if harmonic_source.ndim != 3 or harmonic_source.shape[1] != 1:
+        raise ValueError("harmonic_source must have shape [batch, 1, samples]")
     x = generator.conv_pre(mel)
     noise_sigma = getattr(generator, "noise_sigma", 0.0)
     if noise_sigma is not None and noise_sigma > 0:

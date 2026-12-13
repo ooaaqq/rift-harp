@@ -727,6 +727,11 @@ evaluation = [
     { name = "torchfcpe" },
     { name = "transformers" },
 ]
+inference = [
+    { name = "soundfile" },
+    { name = "torchfcpe" },
+    { name = "transformers" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -735,14 +740,17 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.14.0" },
     { name = "soundfile", marker = "extra == 'dev'", specifier = ">=0.13.1" },
     { name = "soundfile", marker = "extra == 'evaluation'", specifier = ">=0.13.1" },
+    { name = "soundfile", marker = "extra == 'inference'", specifier = ">=0.13.1" },
     { name = "torch", specifier = "==2.14.0" },
     { name = "torchao", specifier = "==0.18.0" },
     { name = "torchaudio", marker = "extra == 'dev'", specifier = "==2.11.0" },
     { name = "torchaudio", marker = "extra == 'evaluation'", specifier = "==2.11.0" },
     { name = "torchfcpe", marker = "extra == 'evaluation'", specifier = "==0.0.4" },
+    { name = "torchfcpe", marker = "extra == 'inference'", specifier = "==0.0.4" },
     { name = "transformers", marker = "extra == 'evaluation'", specifier = ">=5.0.0" },
+    { name = "transformers", marker = "extra == 'inference'", specifier = ">=5.0.0" },
 ]
-provides-extras = ["evaluation", "dev"]
+provides-extras = ["evaluation", "inference", "dev"]
 
 [[package]]
 name = "ruff"
